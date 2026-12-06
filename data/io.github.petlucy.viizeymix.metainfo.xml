@@ -17,6 +17,11 @@
     <binary>viizeymix</binary>
   </provides>
   <releases>
+    <release version="0.8.3" date="2026-12-06">
+      <description>
+        <p>Persists channel settings, follows recreated application streams, and prevents refresh work from blocking the interface.</p>
+      </description>
+    </release>
     <release version="0.8.2" date="2026-09-25">
       <description>
         <p>Automatically discovers application playback streams and removes device display limits.</p>

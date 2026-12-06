@@ -2,8 +2,19 @@ from __future__ import annotations
 
 import math
 import sys
+from collections.abc import Callable
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import (
+    QObject,
+    QPointF,
+    QRectF,
+    QRunnable,
+    QThreadPool,
+    Qt,
+    QTimer,
+    Signal,
+    Slot,
+)
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
     QApplication,
@@ -27,6 +38,29 @@ from PySide6.QtWidgets import (
 from audio_backend import AudioNode, PipeWireBackend
 from effects import format_intellipan, map_intellipan
 from version import __version__
+
+
+class WorkerSignals(QObject):
+    finished = Signal(object)
+    failed = Signal(str)
+
+
+class BackgroundTask(QRunnable):
+    """Run blocking PipeWire work without stalling the Qt event loop."""
+
+    def __init__(self, function: Callable[[], object]) -> None:
+        super().__init__()
+        self.function = function
+        self.signals = WorkerSignals()
+
+    @Slot()
+    def run(self) -> None:
+        try:
+            result = self.function()
+        except Exception as error:  # Keep worker failures out of Qt's event loop.
+            self.signals.failed.emit(str(error))
+        else:
+            self.signals.finished.emit(result)
 
 
 APP_QSS = """
@@ -477,6 +511,7 @@ class VerticalMeter(QWidget):
 
 class ChannelStrip(QFrame):
     route_requested = Signal(object, str, bool)
+    settings_changed = Signal(object)
 
     def __init__(
         self,
@@ -490,9 +525,10 @@ class ChannelStrip(QFrame):
         self.backend = backend
         self.setObjectName("ChannelStrip")
         self.setFixedWidth(235)
+        self.with_intellipan = with_intellipan
         self.routed_targets: dict[str, int] = {}
         self.meter_target = meter_target
-        self.has_meter = meter_target is not None and backend.start_meter(meter_target)
+        self.has_meter = meter_target is not None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(13, 13, 13, 13)
         layout.setSpacing(8)
@@ -522,13 +558,10 @@ class ChannelStrip(QFrame):
             center.addWidget(self.meter)
         self.slider = QSlider(Qt.Vertical)
         self.slider.setRange(0, 100)
-        current_level = backend.get_volume(node.id)
-        fader_percent = round(min(current_level, 1.0) * 100.0)
-        gain_tenths = (
-            round(min(12.0, 20.0 * math.log10(current_level)) * 10.0)
-            if current_level > 1.0
-            else 0
-        )
+        # Saved profiles are restored immediately after construction.  Avoid a
+        # blocking wpctl call here so adding/removing a stream cannot stall Qt.
+        fader_percent = 100
+        gain_tenths = 0
         self.slider.setValue(fader_percent)
         self.slider.setFixedHeight(170)
         self.slider.setToolTip("Volume fader: 0-100% attenuation")
@@ -613,6 +646,8 @@ class ChannelStrip(QFrame):
             y,
             list(self.routed_targets.values()),
         )
+        self.settings_changed.emit(self)
+
     def on_gate_changed(self, value: int) -> None:
         amount = value / 10.0
         self.gate_label.setText(f"{amount:.1f}")
@@ -632,6 +667,7 @@ class ChannelStrip(QFrame):
             self.node.id,
             list(self.routed_targets.values()),
         )
+        self.settings_changed.emit(self)
 
     def set_bus_targets(self, targets: dict[str, AudioNode | None]) -> None:
         if not hasattr(self, "route_buttons"):
@@ -666,6 +702,58 @@ class ChannelStrip(QFrame):
         self.gate_slider.blockSignals(False)
         self.gate_label.setText(f"{amount:.1f}")
 
+    def restore_profile(self, profile: dict) -> None:
+        fader = max(0, min(int(profile.get("fader_percent", 100)), 100))
+        gain = max(0, min(int(profile.get("gain_tenths", 0)), 120))
+        muted = bool(profile.get("muted", False))
+        self.slider.blockSignals(True)
+        self.gain_slider.blockSignals(True)
+        self.mute.blockSignals(True)
+        self.slider.setValue(fader)
+        self.gain_slider.setValue(gain)
+        self.mute.setChecked(muted)
+        self.slider.blockSignals(False)
+        self.gain_slider.blockSignals(False)
+        self.mute.blockSignals(False)
+        self.volume_label.setText(f"{fader}%")
+        self.gain_label.setText(f"+{gain / 10.0:.1f} dB")
+
+        if self.with_intellipan:
+            intellipan = profile.get("intellipan", {})
+            if isinstance(intellipan, dict):
+                for mode, state in intellipan.items():
+                    if not isinstance(state, dict):
+                        continue
+                    self.backend.set_intellipan_state(
+                        self.node.id,
+                        mode,
+                        float(state.get("x", 0.0)),
+                        float(state.get("y", 0.0)),
+                        state.get("parameters", {}),
+                    )
+                self.restore_intellipan_state(intellipan)
+            gate = profile.get("gate", {})
+            if isinstance(gate, dict):
+                self.backend.set_gate_state(self.node.id, gate)
+                self.restore_gate_state(gate)
+
+    def profile(self) -> dict:
+        profile = {
+            "fader_percent": self.slider.value(),
+            "gain_tenths": self.gain_slider.value(),
+            "muted": self.mute.isChecked(),
+            "routes": sorted(self.routed_targets),
+        }
+        if self.with_intellipan:
+            profile["intellipan"] = self.backend.intellipan_state.get(self.node.id, {})
+            profile["gate"] = self.backend.gate_state.get(self.node.id, {})
+        return profile
+
+    def set_meter_available(self, available: bool) -> None:
+        self.has_meter = available and self.meter_target is not None
+        if hasattr(self, "meter"):
+            self.meter.setVisible(self.has_meter)
+
     def clear_route(self, code: str) -> None:
         if not hasattr(self, "route_buttons"):
             return
@@ -673,19 +761,37 @@ class ChannelStrip(QFrame):
         if button.isChecked():
             button.setChecked(False)
 
+    def detach_route_preserving_profile(self, code: str) -> None:
+        """Disconnect an old bus target without changing the saved intent."""
+        target_id = self.routed_targets.get(code)
+        if target_id is not None:
+            self.backend.set_route(self.node.id, target_id, False)
+        self.routed_targets.pop(code, None)
+        self.restore_route_button(code, False)
+
     def restore_route_button(self, code: str, checked: bool) -> None:
         button = self.route_buttons[code]
         button.blockSignals(True)
         button.setChecked(checked)
         button.blockSignals(False)
 
+    def sync_route_state(self, code: str, target_id: int, active: bool) -> None:
+        """Reflect an existing PipeWire route without changing the graph."""
+        if active:
+            self.routed_targets[code] = target_id
+        else:
+            self.routed_targets.pop(code, None)
+        self.restore_route_button(code, active)
+
     def on_volume(self, value: int) -> None:
         self.volume_label.setText(f"{value}%")
         self.apply_volume()
+        self.settings_changed.emit(self)
 
     def on_gain(self, value: int) -> None:
         self.gain_label.setText(f"+{value / 10.0:.1f} dB")
         self.apply_volume()
+        self.settings_changed.emit(self)
 
     def apply_volume(self) -> None:
         if not self.node.is_demo:
@@ -696,14 +802,14 @@ class ChannelStrip(QFrame):
     def on_mute(self, muted: bool) -> None:
         if not self.node.is_demo:
             self.backend.set_mute(self.node.id, muted)
+        self.settings_changed.emit(self)
 
     def update_meter(self) -> None:
         if not self.has_meter or self.meter_target is None:
             return
         level = self.backend.read_meter_level(self.meter_target.id)
         if level is None:
-            self.has_meter = False
-            self.meter.hide()
+            self.meter.set_level(0.0)
             return
         self.meter.set_level(0.0 if self.mute.isChecked() else level)
 
@@ -797,6 +903,15 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.backend = PipeWireBackend()
+        self.thread_pool = QThreadPool(self)
+        self.thread_pool.setMaxThreadCount(4)
+        # QThreadPool owns the C++ QRunnable, but PySide still needs a live
+        # Python reference for the attached WorkerSignals object and slots.
+        self.background_tasks: set[BackgroundTask] = set()
+        self.discovery_busy = False
+        self.closing = False
+        self.runtime_generation = 0
+        self.current_meter_ids: set[int] = set()
         self.discovery_error_shown = False
         self.channel_strips: list[ChannelStrip] = []
         self.input_strips: list[ChannelStrip] = []
@@ -805,6 +920,7 @@ class MainWindow(QMainWindow):
             code: None for code in ("A1", "A2", "A3", "B1", "B2", "B3")
         }
         self.saved_bus_names = self.backend.load_bus_assignments()
+        self.saved_profiles = self.backend.load_channel_profiles()
         self.setWindowTitle("ViiZeyMix")
         self.resize(1450, 870)
 
@@ -825,9 +941,9 @@ class MainWindow(QMainWindow):
         title_wrap.addWidget(subtitle)
         top_layout.addLayout(title_wrap)
         top_layout.addStretch(1)
-        refresh = QPushButton("Refresh devices")
-        refresh.clicked.connect(lambda: self.load_nodes())
-        top_layout.addWidget(refresh)
+        self.refresh_button = QPushButton("Refresh devices")
+        self.refresh_button.clicked.connect(lambda: self.request_discovery(force=True))
+        top_layout.addWidget(self.refresh_button)
         root_layout.addWidget(top)
 
         self.tabs = QTabWidget()
@@ -842,10 +958,10 @@ class MainWindow(QMainWindow):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.update_meters)
         self.timer.start(100)
-        self.load_nodes()
         self.discovery_timer = QTimer(self)
-        self.discovery_timer.timeout.connect(self.poll_nodes)
+        self.discovery_timer.timeout.connect(lambda: self.request_discovery(force=False))
         self.discovery_timer.start(2000)
+        self.request_discovery(force=True)
 
     def show_error(self, message: str) -> None:
         QMessageBox.warning(self, "ViiZeyMix", message)
@@ -879,33 +995,77 @@ class MainWindow(QMainWindow):
             for node in visible
         ))
 
-    def poll_nodes(self) -> None:
-        if QApplication.mouseButtons() != Qt.NoButton:
+    def request_discovery(self, force: bool = False) -> None:
+        if self.closing or self.discovery_busy:
             return
+        if not force and QApplication.mouseButtons() != Qt.NoButton:
+            return
+        self.discovery_busy = True
+        self.refresh_button.setEnabled(False)
+        task = BackgroundTask(lambda: self._discover_nodes(force))
+        task.signals.finished.connect(
+            lambda result, requested=force: self._discovery_finished(result, requested)
+        )
+        task.signals.failed.connect(self._discovery_failed)
+        self.submit_background(task)
+
+    def submit_background(self, task: BackgroundTask) -> None:
+        self.background_tasks.add(task)
+
+        def release_task(_result: object = None, running: BackgroundTask = task) -> None:
+            self.background_tasks.discard(running)
+
+        task.signals.finished.connect(release_task)
+        task.signals.failed.connect(release_task)
+        self.thread_pool.start(task)
+
+    def _discover_nodes(self, ensure_buses: bool) -> tuple[list[AudioNode], list[str], str | None]:
+        errors = self.backend.ensure_virtual_buses() if ensure_buses else []
         nodes = self.backend.enumerate_nodes()
-        if self.backend.last_discovery_error:
+        return nodes, errors, self.backend.last_discovery_error
+
+    def _discovery_finished(self, result: object, force: bool) -> None:
+        self.discovery_busy = False
+        self.refresh_button.setEnabled(True)
+        if self.closing:
+            return
+        nodes, virtual_bus_errors, discovery_error = result
+        if discovery_error and self.node_signature and not force:
             return
         signature = self.discovery_signature(nodes)
-        if signature != self.node_signature:
-            self.load_nodes(nodes)
+        if force or signature != self.node_signature:
+            self.load_nodes(nodes, virtual_bus_errors, discovery_error)
 
-    def load_nodes(self, discovered_nodes: list[AudioNode] | None = None) -> None:
+    def _discovery_failed(self, message: str) -> None:
+        self.discovery_busy = False
+        self.refresh_button.setEnabled(True)
+        if not self.closing:
+            self.show_error(f"Could not refresh PipeWire devices: {message}")
+
+    def poll_nodes(self) -> None:
+        self.request_discovery(force=False)
+
+    def load_nodes(
+        self,
+        nodes: list[AudioNode],
+        virtual_bus_errors: list[str] | None = None,
+        discovery_error: str | None = None,
+    ) -> None:
+        self.runtime_generation += 1
+        generation = self.runtime_generation
         previous_names = {
             code: target.name
             for code, target in self.bus_targets.items()
             if target is not None
         }
         previous_names = {**self.saved_bus_names, **previous_names}
-        self.backend.shutdown_meters()
-        virtual_bus_errors = self.backend.ensure_virtual_buses()
         self.clear_layout(self.inputs_layout)
         self.clear_layout(self.outputs_layout)
         self.channel_strips.clear()
         self.input_strips.clear()
-        nodes = discovered_nodes if discovered_nodes is not None else self.backend.enumerate_nodes()
-        if self.backend.last_discovery_error and not self.discovery_error_shown:
+        if discovery_error and not self.discovery_error_shown:
             self.discovery_error_shown = True
-            message = self.backend.last_discovery_error
+            message = discovery_error
             QTimer.singleShot(
                 0,
                 lambda detail=message: self.show_error(
@@ -926,7 +1086,6 @@ class MainWindow(QMainWindow):
             ),
             key=lambda n: n.display_name.lower(),
         )
-        self.backend.cleanup_dsp_sessions({node.id for node in input_nodes})
         all_outputs = sorted((n for n in nodes if n.is_output), key=lambda n: n.display_name.lower())
         output_nodes = [node for node in all_outputs if not node.is_viizeymix_bus]
         virtual_outputs = {
@@ -958,9 +1117,10 @@ class MainWindow(QMainWindow):
                 with_intellipan=True,
                 meter_target=node,
             )
-            strip.restore_intellipan_state(self.backend.intellipan_state.get(node.id, {}))
-            strip.restore_gate_state(self.backend.gate_state.get(node.id, {}))
+            profile = self.saved_profiles.get(node.persistence_key, {})
+            strip.restore_profile(profile)
             strip.route_requested.connect(self.on_route_requested)
+            strip.settings_changed.connect(self.on_strip_settings_changed)
             self.inputs_layout.addWidget(strip)
             self.channel_strips.append(strip)
             self.input_strips.append(strip)
@@ -996,34 +1156,263 @@ class MainWindow(QMainWindow):
                 with_intellipan=False,
                 meter_target=monitors_by_sink_name.get(node.name),
             )
+            profile = self.saved_profiles.get(node.persistence_key, {})
+            strip.restore_profile(profile)
+            strip.settings_changed.connect(self.on_strip_settings_changed)
             self.outputs_layout.addWidget(strip, 3 + index // 3, index % 3, Qt.AlignTop)
             self.channel_strips.append(strip)
 
         for strip in self.input_strips:
             strip.set_bus_targets(self.bus_targets)
-        self.restore_route_states()
+        self.start_runtime_restore(generation)
 
-    def restore_route_states(self) -> None:
-        if not self.backend.is_live:
-            return
+    def start_runtime_restore(self, generation: int) -> None:
+        targets = {
+            code: target.id
+            for code, target in self.bus_targets.items()
+            if target is not None
+        }
+        input_ids = {strip.node.id for strip in self.input_strips}
+        records = [
+            {
+                "node": strip.node,
+                "meter_target": strip.meter_target,
+                "profile": self.saved_profiles.get(strip.node.persistence_key, {}),
+                "is_input": strip.node.id in input_ids,
+            }
+            for strip in self.channel_strips
+        ]
+        self.current_meter_ids = {
+            record["meter_target"].id
+            for record in records
+            if record["meter_target"] is not None
+        }
+        task = BackgroundTask(
+            lambda: self._restore_runtime(generation, records, targets, input_ids)
+        )
+        task.signals.finished.connect(self._runtime_restore_finished)
+        # A disappearing stream is expected during Firefox churn, so a failed
+        # automatic restore should not present a modal error dialog.
+        self.submit_background(task)
+
+    def _restore_runtime(
+        self,
+        generation: int,
+        records: list[dict],
+        targets: dict[str, int],
+        input_ids: set[int],
+    ) -> tuple[int, dict[int, dict]]:
+        if self.closing or generation != self.runtime_generation:
+            return generation, {}
+        self.backend.cleanup_dsp_sessions(input_ids)
+        wanted_meter_ids = {
+            record["meter_target"].id
+            for record in records
+            if record["meter_target"] is not None
+        }
+        for meter_id in list(self.backend.meter_sessions):
+            if meter_id not in wanted_meter_ids:
+                self.backend.stop_meter(meter_id)
+
         try:
-            state = self.backend.graph_state()
+            graph_state = self.backend.graph_state() if self.backend.is_live else []
         except RuntimeError:
+            graph_state = []
+
+        restored: dict[int, dict] = {}
+        for record in records:
+            if self.closing or generation != self.runtime_generation:
+                break
+            node = record["node"]
+            profile = record["profile"]
+            routes: list[str] = []
+            errors: list[str] = []
+            ui_profile: dict | None = None
+
+            if profile:
+                fader = max(0, min(int(profile.get("fader_percent", 100)), 100)) / 100.0
+                gain_db = max(0, min(int(profile.get("gain_tenths", 0)), 120)) / 10.0
+                self.backend.set_volume(node.id, fader * (10.0 ** (gain_db / 20.0)))
+                self.backend.set_mute(node.id, bool(profile.get("muted", False)))
+            else:
+                current_level, muted = self.backend.get_volume_state(node.id)
+                fader_percent = round(min(current_level, 1.0) * 100.0)
+                gain_tenths = (
+                    round(min(12.0, 20.0 * math.log10(current_level)) * 10.0)
+                    if current_level > 1.0
+                    else 0
+                )
+                ui_profile = {
+                    "fader_percent": fader_percent,
+                    "gain_tenths": gain_tenths,
+                    "muted": muted,
+                }
+
+            if record["is_input"]:
+                desired_routes = profile.get("routes", []) if profile else []
+                if profile:
+                    for mode, state in self.backend.intellipan_state.get(node.id, {}).items():
+                        result = self.backend.set_intellipan_dsp(
+                            node.id,
+                            mode,
+                            float(state.get("x", 0.0)),
+                            float(state.get("y", 0.0)),
+                            [],
+                        )
+                        if not result.success:
+                            errors.append(result.message)
+                    if self.backend.gate_is_active(node.id):
+                        result = self.backend.set_gate_dsp(node.id, [])
+                        if not result.success:
+                            errors.append(result.message)
+
+                    desired_route_set = set(desired_routes)
+                    for code, target_id in targets.items():
+                        enabled = code in desired_route_set
+                        result = self.backend.set_route(node.id, target_id, enabled)
+                        if result.success:
+                            if enabled:
+                                routes.append(code)
+                        else:
+                            errors.append(result.message)
+                else:
+                    for code, target_id in targets.items():
+                        if self.backend.route_is_active_for_source(
+                            graph_state, node.id, target_id
+                        ):
+                            routes.append(code)
+
+            meter_target = record["meter_target"]
+            meter_available = (
+                meter_target is not None and self.backend.start_meter(meter_target)
+            )
+            if self.closing or generation != self.runtime_generation:
+                if (
+                    meter_target is not None
+                    and meter_target.id not in self.current_meter_ids
+                ):
+                    self.backend.stop_meter(meter_target.id)
+                break
+            restored[node.id] = {
+                "routes": routes,
+                "meter": meter_available,
+                "errors": errors,
+                "ui_profile": ui_profile,
+            }
+        return generation, restored
+
+    def _runtime_restore_finished(self, result: object) -> None:
+        generation, restored = result
+        if self.closing or generation != self.runtime_generation:
             return
-        for strip in self.input_strips:
-            for code, target in self.bus_targets.items():
+        for strip in self.channel_strips:
+            state = restored.get(strip.node.id, {})
+            ui_profile = state.get("ui_profile")
+            if ui_profile is not None:
+                strip.restore_profile(ui_profile)
+            strip.set_meter_available(bool(state.get("meter", False)))
+            if strip not in self.input_strips:
+                continue
+            for code in state.get("routes", []):
+                target = self.bus_targets.get(code)
                 if target is None:
                     continue
-                if self.backend.route_is_active_for_source(state, strip.node.id, target.id):
-                    strip.routed_targets[code] = target.id
-                    strip.restore_route_button(code, True)
+                strip.routed_targets[code] = target.id
+                strip.restore_route_button(code, True)
+        # PipeWire links can predate ViiZeyMix (for example links created in
+        # Helvum), and a newly appeared application stream may already be
+        # connected.  Reconcile the buttons with the live graph after all
+        # saved settings and DSP routes have been restored.
+        self.request_route_state_sync()
+
+    def request_route_state_sync(
+        self,
+        codes: set[str] | None = None,
+        enforce_saved: bool = False,
+    ) -> None:
+        if self.closing or not self.backend.is_live:
+            return
+        generation = self.runtime_generation
+        source_ids = [strip.node.id for strip in self.input_strips]
+        target_ids = {
+            code: target.id
+            for code, target in self.bus_targets.items()
+            if target is not None and (codes is None or code in codes)
+        }
+        if not source_ids or not target_ids:
+            return
+        profiles = {
+            strip.node.id: self.saved_profiles.get(strip.node.persistence_key, {})
+            for strip in self.input_strips
+        }
+        task = BackgroundTask(
+            lambda: self._read_route_states(
+                generation,
+                source_ids,
+                target_ids,
+                profiles,
+                enforce_saved,
+            )
+        )
+        task.signals.finished.connect(self._route_state_sync_finished)
+        # A stream disappearing during this read is normal and will be
+        # reconciled by the next discovery pass.
+        self.submit_background(task)
+
+    def _read_route_states(
+        self,
+        generation: int,
+        source_ids: list[int],
+        target_ids: dict[str, int],
+        profiles: dict[int, dict],
+        enforce_saved: bool,
+    ) -> tuple[int, dict[str, int], dict[int, set[str]]]:
+        if enforce_saved:
+            for source_id in source_ids:
+                profile = profiles.get(source_id, {})
+                if not profile:
+                    continue
+                desired = set(profile.get("routes", []))
+                for code, target_id in target_ids.items():
+                    self.backend.set_route(
+                        source_id,
+                        target_id,
+                        code in desired,
+                    )
+        state = self.backend.graph_state()
+        active = self.backend.active_bus_routes(state, source_ids, target_ids)
+        return generation, target_ids, active
+
+    def _route_state_sync_finished(self, result: object) -> None:
+        generation, target_ids, active = result
+        if self.closing or generation != self.runtime_generation:
+            return
+        # Ignore a worker result if a bus was reassigned while it was reading
+        # the graph.  The reassignment starts a fresh synchronization pass.
+        for code, target_id in target_ids.items():
+            current = self.bus_targets.get(code)
+            if current is None or current.id != target_id:
+                return
+        for strip in self.input_strips:
+            active_codes = active.get(strip.node.id, set())
+            for code, target_id in target_ids.items():
+                strip.sync_route_state(code, target_id, code in active_codes)
+
+    def on_strip_settings_changed(self, strip: ChannelStrip) -> None:
+        key = strip.node.persistence_key
+        profile = strip.profile()
+        self.saved_profiles[key] = profile
+        try:
+            self.backend.save_channel_profile(key, profile)
+        except OSError as error:
+            self.show_error(f"Could not save channel settings: {error}")
 
     def on_bus_target_changed(self, code: str, target: AudioNode | None) -> None:
         old_target = self.bus_targets.get(code)
         if old_target == target:
             return
         for strip in self.input_strips:
-            strip.clear_route(code)
+            strip.detach_route_preserving_profile(code)
         self.bus_targets[code] = target
         if code.startswith("A"):
             self.saved_bus_names = {
@@ -1037,6 +1426,10 @@ class MainWindow(QMainWindow):
                 self.show_error(f"Could not save bus assignment: {error}")
         for strip in self.input_strips:
             strip.set_bus_targets(self.bus_targets)
+
+        if target is not None:
+            self.request_route_state_sync({code}, enforce_saved=True)
+
     def on_route_requested(self, strip: ChannelStrip, code: str, enabled: bool) -> None:
         target = self.bus_targets.get(code)
         target_id = target.id if target is not None else None
@@ -1057,18 +1450,24 @@ class MainWindow(QMainWindow):
             strip.routed_targets[code] = target_id
         else:
             strip.routed_targets.pop(code, None)
+        self.on_strip_settings_changed(strip)
+
     def update_meters(self) -> None:
         for strip in self.channel_strips:
             strip.update_meter()
 
     def closeEvent(self, event) -> None:
+        self.closing = True
+        self.timer.stop()
+        self.discovery_timer.stop()
+        self.thread_pool.clear()
+        self.background_tasks.clear()
         for strip in self.input_strips:
             self.backend.deactivate_intellipan_dsp(
                 strip.node.id,
                 list(strip.routed_targets.values()),
             )
-        self.backend.shutdown_meters()
-        self.backend.shutdown_dsp()
+        self.backend.begin_shutdown()
         super().closeEvent(event)
 
 

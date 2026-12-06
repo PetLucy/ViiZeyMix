@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.8.3 - 2026-12-06
+
+- Persist channel volume, gain, mute, gate, IntelliPan, and A/B route settings
+  in `~/.config/viizeymix/config.json`.
+- Match application streams by stable media class and process identity so a
+  recreated Firefox source automatically inherits its previous configuration.
+- Move PipeWire discovery, automatic route restoration, DSP restoration, and
+  meter setup away from the GUI thread to prevent refresh-related hangs.
+- Preserve channel profiles when hardware bus assignments are saved.
+- Keep peak meters attached across Firefox pause/resume cycles by targeting
+  each stream's unique PipeWire object serial and allowing automatic relinking.
+- Synchronize A1-A3 and B1-B3 buttons with existing PipeWire links whenever a
+  bus is assigned or a newly discovered input source is restored.
+- Treat saved A/B button states as authoritative when ViiZeyMix opens: restore
+  checked routes and remove conflicting routes saved as unchecked.
+
 ## 0.8.2 - 2026-09-25
 
 - Added automatic discovery of application playback streams such as Firefox.

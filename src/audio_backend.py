@@ -54,6 +54,26 @@ class AudioNode:
         return self.media_class or "PipeWire node"
 
     @property
+    def persistence_key(self) -> str:
+        """Return an identity that survives transient PipeWire node IDs.
+
+        Application playback nodes (Firefox in particular) are recreated when
+        playback pauses and resumes.  Their process binary is substantially
+        more stable than either the numeric node ID or the stream node name.
+        Physical devices retain their stable PipeWire node name.
+        """
+        if self.media_class.startswith("Stream/"):
+            identity = (
+                self.application_binary
+                or self.application_name
+                or self.name
+                or self.display_name
+            )
+            return f"{self.media_class}:{identity}".casefold()
+        identity = self.name or self.description or self.display_name
+        return f"{self.media_class or 'Node'}:{identity}".casefold()
+
+    @property
     def is_output(self) -> bool:
         return "Sink" in self.media_class
 
@@ -129,6 +149,7 @@ class PipeWireBackend:
         self.gate_state: dict[int, dict] = {}
         self.dsp_sessions: dict[int, DspSession] = {}
         self.meter_sessions: dict[int, MeterSession] = {}
+        self.shutting_down = False
         config_root = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
         self.config_path = config_root / "viizeymix" / "config.json"
 
@@ -325,11 +346,21 @@ class PipeWireBackend:
                 errors.append(f"{code} input creation failed: {error}")
         return errors
 
-    def load_bus_assignments(self) -> dict[str, str]:
+    def load_config(self) -> dict:
         try:
             data = json.loads(self.config_path.read_text(encoding="utf-8"))
         except (OSError, ValueError, json.JSONDecodeError):
             return {}
+        return data if isinstance(data, dict) else {}
+
+    def save_config(self, data: dict) -> None:
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self.config_path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        os.replace(temporary, self.config_path)
+
+    def load_bus_assignments(self) -> dict[str, str]:
+        data = self.load_config()
         assignments = data.get("hardware_bus_assignments", {})
         if not isinstance(assignments, dict):
             return {}
@@ -340,9 +371,28 @@ class PipeWireBackend:
         }
 
     def save_bus_assignments(self, assignments: dict[str, str]) -> None:
-        self.config_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"hardware_bus_assignments": assignments}
-        self.config_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        payload = self.load_config()
+        payload["hardware_bus_assignments"] = assignments
+        self.save_config(payload)
+
+    def load_channel_profiles(self) -> dict[str, dict]:
+        profiles = self.load_config().get("channel_profiles", {})
+        if not isinstance(profiles, dict):
+            return {}
+        return {
+            str(key): value
+            for key, value in profiles.items()
+            if isinstance(key, str) and isinstance(value, dict)
+        }
+
+    def save_channel_profile(self, key: str, profile: dict) -> None:
+        payload = self.load_config()
+        profiles = payload.get("channel_profiles", {})
+        if not isinstance(profiles, dict):
+            profiles = {}
+        profiles[key] = profile
+        payload["channel_profiles"] = profiles
+        self.save_config(payload)
 
     @staticmethod
     def parse_graph_state(raw_json: str) -> list[dict]:
@@ -375,6 +425,31 @@ class PipeWireBackend:
                     return int(item["id"])
                 except (KeyError, TypeError, ValueError):
                     return None
+        return None
+
+    @staticmethod
+    def node_serial(state: list[dict], node_id: int) -> str | None:
+        """Return the stable target value understood by pw-cat.
+
+        PipeWire's ``pw-cat --target`` accepts an object serial (or a node
+        name), not the transient global object ID exposed by ``pw-dump``.
+        Application streams frequently share a node name, so using the serial
+        is the only unambiguous way to keep a meter attached to one stream.
+        """
+        for item in state:
+            if not str(item.get("type", "")).endswith(":Node"):
+                continue
+            try:
+                item_id = int(item.get("id", -1))
+            except (TypeError, ValueError):
+                continue
+            if item_id != node_id:
+                continue
+            props = item.get("info", {}).get("props", {}) or {}
+            serial = props.get("object.serial")
+            if serial is not None and str(serial):
+                return str(serial)
+            return None
         return None
 
     @staticmethod
@@ -500,7 +575,25 @@ class PipeWireBackend:
     def set_route(self, source_node_id: int, target_node_id: int, enabled: bool) -> RoutingResult:
         session = self.dsp_sessions.get(source_node_id)
         routed_source_id = session.node_id if session is not None else source_node_id
-        return self._set_route_direct(routed_source_id, target_node_id, enabled)
+        routed = self._set_route_direct(routed_source_id, target_node_id, enabled)
+        if enabled or session is None or not routed.success:
+            return routed
+
+        # An external patchbay can leave a direct source link alongside the
+        # processed DSP link.  An authoritative "off" state must remove both
+        # paths or audio can continue flowing while the button appears off.
+        direct = self._set_route_direct(source_node_id, target_node_id, False)
+        if not direct.success:
+            return RoutingResult(
+                False,
+                direct.message,
+                routed.changed_links + direct.changed_links,
+            )
+        return RoutingResult(
+            True,
+            "Route disconnected",
+            routed.changed_links + direct.changed_links,
+        )
 
     def route_is_active_for_source(
         self,
@@ -512,7 +605,29 @@ class PipeWireBackend:
         routed_source_id = session.node_id if session is not None else source_node_id
         return self.route_is_active(state, routed_source_id, target_node_id)
 
+    def active_bus_routes(
+        self,
+        state: list[dict],
+        source_node_ids: list[int],
+        targets: dict[str, int],
+    ) -> dict[int, set[str]]:
+        """Map each visible source to the buses already linked in PipeWire."""
+        return {
+            source_node_id: {
+                code
+                for code, target_node_id in targets.items()
+                if self.route_is_active_for_source(
+                    state,
+                    source_node_id,
+                    target_node_id,
+                )
+            }
+            for source_node_id in source_node_ids
+        }
+
     def ensure_intellipan_dsp(self, source_node_id: int) -> tuple[DspSession | None, RoutingResult]:
+        if self.shutting_down:
+            return None, RoutingResult(False, "ViiZeyMix is shutting down")
         session = self.dsp_sessions.get(source_node_id)
         if session is not None and session.process.poll() is None:
             return session, RoutingResult(True, "IntelliPan DSP is ready")
@@ -539,6 +654,8 @@ class PipeWireBackend:
         dsp_node_id: int | None = None
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
+            if self.shutting_down:
+                break
             if process.poll() is not None:
                 break
             try:
@@ -753,7 +870,7 @@ class PipeWireBackend:
                 self.stop_intellipan_dsp(source_node_id)
 
     def start_meter(self, node: AudioNode) -> bool:
-        if node.is_demo:
+        if node.is_demo or self.shutting_down:
             return False
         existing = self.meter_sessions.get(node.id)
         if existing is not None and existing.process.poll() is None:
@@ -763,12 +880,21 @@ class PipeWireBackend:
         pw_cat = shutil.which("pw-cat") or shutil.which("pw-record")
         if pw_cat is None:
             return False
+        try:
+            initial_state = self.graph_state()
+        except RuntimeError:
+            return False
+        target_serial = self.node_serial(initial_state, node.id)
+        if target_serial is None:
+            return False
         meter_name = f"viizeymix_meter_{node.id}"
         command = [pw_cat]
         if Path(pw_cat).name != "pw-record":
             command.append("--record")
         command.extend(
             [
+                "--target",
+                target_serial,
                 "--raw",
                 "--format",
                 "f32",
@@ -786,7 +912,6 @@ class PipeWireBackend:
                         "node.name": meter_name,
                         "application.name": "ViiZeyMix Meter",
                         "node.passive": True,
-                        "node.autoconnect": False,
                     },
                     separators=(",", ":"),
                 ),
@@ -811,6 +936,8 @@ class PipeWireBackend:
         meter_node_id: int | None = None
         deadline = time.monotonic() + 1.5
         while time.monotonic() < deadline:
+            if self.shutting_down:
+                break
             if process.poll() is not None:
                 break
             try:
@@ -823,16 +950,16 @@ class PipeWireBackend:
                 pass
             time.sleep(0.025)
 
-        if meter_node_id is None:
-            process.terminate()
-            return False
-
-        link_result = self._set_route_direct(node.id, meter_node_id, True)
-        if not link_result.success:
+        if meter_node_id is None or self.shutting_down:
             process.terminate()
             return False
         self.meter_sessions[node.id] = MeterSession(process=process)
         return True
+
+    def begin_shutdown(self) -> None:
+        self.shutting_down = True
+        self.shutdown_meters()
+        self.shutdown_dsp()
 
     def read_meter_level(self, node_id: int) -> float | None:
         session = self.meter_sessions.get(node_id)
@@ -885,9 +1012,9 @@ class PipeWireBackend:
         for node_id in list(self.meter_sessions):
             self.stop_meter(node_id)
 
-    def get_volume(self, node_id: int) -> float:
+    def get_volume_state(self, node_id: int) -> tuple[float, bool]:
         if node_id >= 1_000_000:
-            return 1.0
+            return 1.0, False
         try:
             result = subprocess.run(
                 ["wpctl", "get-volume", str(node_id)],
@@ -897,9 +1024,13 @@ class PipeWireBackend:
                 check=True,
             )
         except (OSError, subprocess.SubprocessError):
-            return 1.0
+            return 1.0, False
         match = re.search(r"Volume:\s*([0-9]+(?:\.[0-9]+)?)", result.stdout)
-        return max(0.0, min(float(match.group(1)), 4.0)) if match else 1.0
+        volume = max(0.0, min(float(match.group(1)), 4.0)) if match else 1.0
+        return volume, "[MUTED]" in result.stdout
+
+    def get_volume(self, node_id: int) -> float:
+        return self.get_volume_state(node_id)[0]
 
     def set_volume(self, node_id: int, value: float) -> None:
         value = max(0.0, min(value, 4.0))

@@ -3,9 +3,10 @@
 ViiZeyMix is a VoiceMeeter-style mixer for Linux built around PipeWire,
 PySide6, and native C audio helpers.
 
-Version 0.8.2 automatically discovers application playback streams such as
-Firefox and removes the previous device display limits. An Arch/AUR package
-and a portable AppImage are available.
+Version 0.8.3 remembers channel controls and routing between launches. It also
+recognizes replacement Firefox playback nodes as the same application source
+and performs automatic PipeWire refresh work outside the GUI thread. An
+Arch/AUR package and a portable AppImage are available.
 
 ## Installation
 
@@ -26,6 +27,8 @@ and a portable AppImage are available.
 - B1-B3 virtual Stream, Chat, and Record mix buses
 - selectable B1-B3 capture devices for voice chat, games, and recording apps
 - persistent hardware bus selection
+- persistent volume, gain, mute, gate, IntelliPan, and routing settings
+- stable application profiles that follow recreated Firefox playback streams
 - multi-output source routing
 - live -60 to 0 dBFS peak meters
 - honest 0-100% volume attenuation plus separate 0 to +12 dB gain

@@ -75,6 +75,43 @@ class RoutingTests(TestCase):
         ]
         self.assertTrue(self.backend.route_is_active(state, 10, 20))
 
+    def test_active_bus_routes_reconstructs_buttons_for_existing_links(self) -> None:
+        state = [
+            *self.state,
+            port(110, 11, "out", "FL"),
+            port(111, 11, "out", "FR"),
+            port(210, 21, "in", "FL"),
+            port(211, 21, "in", "FR"),
+            {
+                "id": 300,
+                "type": "PipeWire:Interface:Link",
+                "info": {"output-port-id": 100, "input-port-id": 200},
+            },
+            {
+                "id": 301,
+                "type": "PipeWire:Interface:Link",
+                "info": {"output-port-id": 101, "input-port-id": 201},
+            },
+            {
+                "id": 302,
+                "type": "PipeWire:Interface:Link",
+                "info": {"output-port-id": 110, "input-port-id": 210},
+            },
+            {
+                "id": 303,
+                "type": "PipeWire:Interface:Link",
+                "info": {"output-port-id": 111, "input-port-id": 211},
+            },
+        ]
+
+        active = self.backend.active_bus_routes(
+            state,
+            [10, 11],
+            {"A1": 20, "B1": 21},
+        )
+
+        self.assertEqual(active, {10: {"A1"}, 11: {"B1"}})
+
     @patch("audio_backend.shutil.which", return_value="/usr/bin/tool")
     @patch("audio_backend.subprocess.run")
     def test_set_route_creates_lingering_links(self, run, _which) -> None:
@@ -98,6 +135,31 @@ class RoutingTests(TestCase):
         self.assertTrue(result.success)
         direct.assert_called_once_with(30, 20, True)
 
+    def test_disabling_saved_route_removes_processed_and_direct_paths(self) -> None:
+        process = MagicMock()
+        process.poll.return_value = None
+        self.backend.dsp_sessions[10] = DspSession(
+            process,
+            30,
+            "viizeymix_intellipan_10",
+        )
+        with patch.object(
+            self.backend,
+            "_set_route_direct",
+            side_effect=[
+                RoutingResult(True, "filtered disconnected", 2),
+                RoutingResult(True, "direct disconnected", 2),
+            ],
+        ) as direct:
+            result = self.backend.set_route(10, 20, False)
+
+        self.assertTrue(result.success)
+        self.assertEqual(result.changed_links, 4)
+        self.assertEqual(
+            direct.call_args_list,
+            [call(30, 20, False), call(10, 20, False)],
+        )
+
     def test_application_playback_stream_is_an_input_source(self) -> None:
         node = AudioNode(
             42,
@@ -110,6 +172,28 @@ class RoutingTests(TestCase):
         )
         self.assertTrue(node.is_input_or_source)
         self.assertFalse(node.is_output)
+
+    def test_application_stream_identity_survives_pipewire_node_recreation(self) -> None:
+        first = AudioNode(
+            100,
+            "Firefox",
+            "Firefox",
+            "Stream/Output/Audio",
+            "Firefox",
+            "firefox",
+            "AudioStream",
+        )
+        replacement = AudioNode(
+            272,
+            "Firefox",
+            "Firefox",
+            "Stream/Output/Audio",
+            "Firefox",
+            "firefox",
+            "A different tab title",
+        )
+        self.assertEqual(first.persistence_key, replacement.persistence_key)
+        self.assertEqual(first.persistence_key, "stream/output/audio:firefox")
 
     def test_enabling_intellipan_migrates_existing_routes_through_filter(self) -> None:
         process = MagicMock()
@@ -353,7 +437,7 @@ class RoutingTests(TestCase):
     @patch("audio_backend.os.set_blocking")
     @patch("audio_backend.subprocess.Popen")
     @patch("audio_backend.shutil.which", return_value="/usr/bin/pw-cat")
-    def test_meter_links_unique_source_to_non_autoconnecting_meter(
+    def test_meter_targets_unique_source_serial_for_reconnection(
         self, _which, popen, _set_blocking
     ) -> None:
         process = MagicMock()
@@ -379,22 +463,39 @@ class RoutingTests(TestCase):
             port(901, 900, "in", "FL"),
             port(902, 900, "in", "FR"),
         ]
+        source_state = [
+            {
+                "id": 272,
+                "type": "PipeWire:Interface:Node",
+                "info": {"props": {"object.serial": 812}},
+            }
+        ]
         with (
-            patch.object(self.backend, "graph_state", return_value=meter_state),
             patch.object(
                 self.backend,
-                "_set_route_direct",
-                return_value=RoutingResult(True, "linked", 2),
-            ) as direct,
+                "graph_state",
+                side_effect=[source_state, meter_state],
+            ),
         ):
             self.assertTrue(self.backend.start_meter(node))
 
         command = popen.call_args.args[0]
-        self.assertNotIn("--target", command)
+        self.assertEqual(command[command.index("--target") + 1], "812")
         properties = json.loads(command[command.index("--properties") + 1])
-        self.assertFalse(properties["node.autoconnect"])
+        self.assertNotIn("node.autoconnect", properties)
+        self.assertTrue(properties["node.passive"])
         self.assertEqual(properties["node.name"], "viizeymix_meter_272")
-        direct.assert_called_once_with(272, 900, True)
+
+    def test_node_serial_does_not_confuse_global_id_with_target_serial(self) -> None:
+        state = [
+            {
+                "id": 272,
+                "type": "PipeWire:Interface:Node",
+                "info": {"props": {"object.serial": "812"}},
+            }
+        ]
+        self.assertEqual(self.backend.node_serial(state, 272), "812")
+        self.assertIsNone(self.backend.node_serial(state, 999))
 
     def test_hardware_bus_assignments_persist_by_stable_node_name(self) -> None:
         with TemporaryDirectory() as directory:
@@ -402,6 +503,25 @@ class RoutingTests(TestCase):
             expected = {"A1": "alsa_output.usb-headset", "A2": "alsa_output.hdmi"}
             self.backend.save_bus_assignments(expected)
             self.assertEqual(self.backend.load_bus_assignments(), expected)
+
+    def test_channel_profile_and_bus_assignments_share_one_config(self) -> None:
+        with TemporaryDirectory() as directory:
+            self.backend.config_path = Path(directory) / "config.json"
+            profile = {
+                "fader_percent": 72,
+                "gain_tenths": 25,
+                "muted": False,
+                "routes": ["A1", "B1"],
+                "gate": {"enabled": True, "amount": 4.0},
+            }
+            key = "stream/output/audio:firefox"
+            self.backend.save_channel_profile(key, profile)
+            self.backend.save_bus_assignments({"A1": "alsa_output.usb-headset"})
+            self.assertEqual(self.backend.load_channel_profiles()[key], profile)
+            self.assertEqual(
+                self.backend.load_bus_assignments(),
+                {"A1": "alsa_output.usb-headset"},
+            )
 
     def test_stale_intellipan_processors_are_stopped_after_source_disappears(self) -> None:
         process = MagicMock()
