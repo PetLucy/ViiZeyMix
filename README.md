@@ -3,9 +3,10 @@
 ViiZeyMix is a VoiceMeeter-style mixer for Linux built around PipeWire,
 PySide6, and native C audio helpers.
 
-Version 0.8.3 remembers channel controls and routing between launches. It also
-recognizes replacement Firefox playback nodes as the same application source
-and performs automatic PipeWire refresh work outside the GUI thread. An
+Version 0.8.4 creates the B1-B3 buses at login so OBS sources that use them
+work after a reboot. ViiZeyMix remembers channel controls and routing between
+launches, recognizes replacement Firefox playback nodes as the same application
+source, and performs automatic PipeWire refresh work outside the GUI thread. An
 Arch/AUR package and a portable AppImage are available.
 
 ## Installation
@@ -36,6 +37,14 @@ Arch/AUR package and a portable AppImage are available.
 - native stereo-linked noise gate with a compact 0-10 control
 - native IntelliPan Color, Modulation, and Position processing
 - cleanup of ViiZeyMix filters and meters on explicit exit
+
+## Virtual buses at login
+
+ViiZeyMix writes `~/.config/pipewire/pipewire-pulse.conf.d/50-viizeymix-buses.conf`
+so that B1-B3 exist from login onward. Apps such as OBS open their saved audio
+devices once at launch, and would otherwise stay silent if started before
+ViiZeyMix. ViiZeyMix must still be open to route audio into the buses. After
+uninstalling ViiZeyMix, delete that file to remove the buses.
 
 ## Gate and IntelliPan controls
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.4 - 2026-12-26
+
+- Create B1-B3 when the PipeWire sound server starts instead of only when
+  ViiZeyMix opens, so OBS sources that use a bus work after a reboot without
+  being reselected. ViiZeyMix writes the required fragment to
+  `~/.config/pipewire/pipewire-pulse.conf.d/50-viizeymix-buses.conf`.
+
 ## 0.8.3 - 2026-12-06
 
 - Persist channel volume, gain, mute, gate, IntelliPan, and A/B route settings

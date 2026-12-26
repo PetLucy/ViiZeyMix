@@ -394,6 +394,33 @@ class RoutingTests(TestCase):
         self.assertEqual(self.backend.ensure_virtual_buses(), [])
         self.assertEqual(run.call_count, 2)
 
+    def test_startup_config_creates_every_bus_and_source(self) -> None:
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "pipewire-pulse.conf.d" / "buses.conf"
+            self.backend.startup_config_path = path
+            self.assertIsNone(self.backend.install_startup_config())
+            content = path.read_text(encoding="utf-8")
+            for code in ("b1", "b2", "b3"):
+                self.assertIn(f"module-null-sink sink_name=viizeymix_{code} ", content)
+                self.assertIn(
+                    f"master=viizeymix_{code}.monitor source_name=viizeymix_{code}_source ",
+                    content,
+                )
+            # A sound server must still start if a bus cannot be created.
+            self.assertEqual(content.count("load-module"), 6)
+            self.assertEqual(content.count("[ nofail ]"), 6)
+
+            with patch("audio_backend.os.replace") as replace:
+                self.assertIsNone(self.backend.install_startup_config())
+                replace.assert_not_called()
+
+    def test_startup_config_failure_is_reported(self) -> None:
+        with TemporaryDirectory() as directory:
+            blocker = Path(directory) / "file"
+            blocker.write_text("", encoding="utf-8")
+            self.backend.startup_config_path = blocker / "buses.conf"
+            self.assertIn("start at login", self.backend.install_startup_config() or "")
+
     def test_sink_monitor_is_identified_for_real_output_metering(self) -> None:
         node = AudioNode(
             32,

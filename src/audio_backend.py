@@ -24,6 +24,52 @@ VIRTUAL_BUS_SOURCES = {
     for code, (sink_name, description) in VIRTUAL_BUSES.items()
 }
 
+STARTUP_CONFIG_NAME = "50-viizeymix-buses.conf"
+
+
+def bus_sink_module(code: str) -> list[str]:
+    """Return the module name and arguments that create a bus playback sink."""
+    sink_name, description = VIRTUAL_BUSES[code]
+    return [
+        "module-null-sink",
+        f"sink_name={sink_name}",
+        f"sink_properties=device.description={description}",
+        "channels=2",
+        "channel_map=front-left,front-right",
+    ]
+
+
+def bus_source_module(code: str) -> list[str]:
+    """Return the module name and arguments that create a bus capture source."""
+    source_name, description = VIRTUAL_BUS_SOURCES[code]
+    return [
+        "module-remap-source",
+        f"master={VIRTUAL_BUSES[code][0]}.monitor",
+        f"source_name={source_name}",
+        f"source_properties=device.description={description}",
+        "channels=2",
+        "channel_map=front-left,front-right",
+        "master_channel_map=front-left,front-right",
+        "remix=no",
+    ]
+
+
+def startup_config_text() -> str:
+    """Return a pipewire-pulse fragment that creates B1-B3 when it starts."""
+    modules = [bus_sink_module(code) for code in VIRTUAL_BUSES]
+    modules += [bus_source_module(code) for code in VIRTUAL_BUS_SOURCES]
+    # nofail keeps a bus problem from ever stopping the user's sound server.
+    commands = "".join(
+        f'    {{ cmd = "load-module" args = "{" ".join(module)}" flags = [ nofail ] }}\n'
+        for module in modules
+    )
+    return (
+        "# Written by ViiZeyMix. Creates the B1-B3 buses at login so apps such as\n"
+        "# OBS can open them before ViiZeyMix is running. Delete this file after\n"
+        "# uninstalling ViiZeyMix; ViiZeyMix rewrites it at every launch.\n"
+        f"pulse.cmd = [\n{commands}]\n"
+    )
+
 
 @dataclass(frozen=True)
 class AudioNode:
@@ -152,6 +198,9 @@ class PipeWireBackend:
         self.shutting_down = False
         config_root = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
         self.config_path = config_root / "viizeymix" / "config.json"
+        self.startup_config_path = (
+            config_root / "pipewire" / "pipewire-pulse.conf.d" / STARTUP_CONFIG_NAME
+        )
 
     def resolve_helper(self, filename: str) -> Path:
         """Locate a native helper in development, system, or bundled layouts."""
@@ -256,6 +305,25 @@ class PipeWireBackend:
         self.last_discovery_error = None
         return nodes
 
+    def install_startup_config(self) -> str | None:
+        """Have pipewire-pulse create the buses at login; return any error.
+
+        Recording apps such as OBS open a saved device once at launch and do
+        not retry, so the buses must exist before ViiZeyMix itself is opened.
+        """
+        path = self.startup_config_path
+        content = startup_config_text()
+        try:
+            if path.is_file() and path.read_text(encoding="utf-8") == content:
+                return None
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = path.with_suffix(".tmp")
+            temporary.write_text(content, encoding="utf-8")
+            os.replace(temporary, path)
+        except (OSError, ValueError) as error:
+            return f"Could not set up B1-B3 to start at login: {error}"
+        return None
+
     def ensure_virtual_buses(self) -> list[str]:
         """Create B1-B3 playback sinks and app-selectable capture sources."""
         if not self.backend_binary.exists():
@@ -280,20 +348,12 @@ class PipeWireBackend:
             if len(fields := line.split()) >= 2
         }
         errors: list[str] = []
-        for code, (sink_name, description) in VIRTUAL_BUSES.items():
+        for code, (sink_name, _description) in VIRTUAL_BUSES.items():
             if sink_name in existing:
                 continue
             try:
                 subprocess.run(
-                    [
-                        "pactl",
-                        "load-module",
-                        "module-null-sink",
-                        f"sink_name={sink_name}",
-                        f"sink_properties=device.description={description}",
-                        "channels=2",
-                        "channel_map=front-left,front-right",
-                    ],
+                    ["pactl", "load-module", *bus_sink_module(code)],
                     capture_output=True,
                     text=True,
                     timeout=4,
@@ -319,24 +379,12 @@ class PipeWireBackend:
             for line in source_listing.splitlines()
             if len(fields := line.split()) >= 2
         }
-        for code, (source_name, description) in VIRTUAL_BUS_SOURCES.items():
+        for code, (source_name, _description) in VIRTUAL_BUS_SOURCES.items():
             if source_name in existing_sources:
                 continue
-            sink_name = VIRTUAL_BUSES[code][0]
             try:
                 subprocess.run(
-                    [
-                        "pactl",
-                        "load-module",
-                        "module-remap-source",
-                        f"master={sink_name}.monitor",
-                        f"source_name={source_name}",
-                        f"source_properties=device.description={description}",
-                        "channels=2",
-                        "channel_map=front-left,front-right",
-                        "master_channel_map=front-left,front-right",
-                        "remix=no",
-                    ],
+                    ["pactl", "load-module", *bus_source_module(code)],
                     capture_output=True,
                     text=True,
                     timeout=4,

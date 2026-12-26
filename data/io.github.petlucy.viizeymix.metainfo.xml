@@ -17,6 +17,11 @@
     <binary>viizeymix</binary>
   </provides>
   <releases>
+    <release version="0.8.4" date="2026-12-26">
+      <description>
+        <p>Creates the B1-B3 buses at login so recording apps such as OBS can open them after a reboot.</p>
+      </description>
+    </release>
     <release version="0.8.3" date="2026-12-06">
       <description>
         <p>Persists channel settings, follows recreated application streams, and prevents refresh work from blocking the interface.</p>

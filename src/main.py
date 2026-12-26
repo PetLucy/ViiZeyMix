@@ -1020,7 +1020,11 @@ class MainWindow(QMainWindow):
         self.thread_pool.start(task)
 
     def _discover_nodes(self, ensure_buses: bool) -> tuple[list[AudioNode], list[str], str | None]:
-        errors = self.backend.ensure_virtual_buses() if ensure_buses else []
+        errors: list[str] = []
+        if ensure_buses:
+            errors = self.backend.ensure_virtual_buses()
+            if self.backend.is_live and (error := self.backend.install_startup_config()):
+                errors.append(error)
         nodes = self.backend.enumerate_nodes()
         return nodes, errors, self.backend.last_discovery_error
 
